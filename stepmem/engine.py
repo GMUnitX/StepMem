@@ -1,12 +1,12 @@
 """StepMem 推理引擎。
 
-生成循环以 token 为单位维护 KV cache，并在每个解码步抓取：
-* 最后一层（可配置）注意力分布（对多头平均）；
-* 最后一层隐藏状态（步骤首 token 作为检索/存储键）。
+生成循环以 token 为单位维护 KV cache，并在每个解码步抓取最后一层隐藏状态：
+它既充当步骤的检索/存储键，也通过相邻 token 之间的余弦相似度充当步骤边界信号。
 
-检测到步骤边界后：先关闭并写入上一段步骤，再以新步骤首 token 的隐藏状态检索，
-命中且高于阈值时把记忆原文 token 化后追加进上下文（同时扩展 KV cache），
-随后继续生成。检索键在注入前计算，与存储键处于同一表示空间。
+检测到步骤边界后：先关闭上一段步骤（写入模式下写入记忆库），再以新步骤
+首 token 的隐藏状态检索，命中且高于阈值时把记忆原文 token 化后追加进上下文
+（同时扩展 KV cache），随后继续生成。检索键在注入前计算，与存储键处于
+同一表示空间。整个过程不读取注意力权重，SDPA / FlashAttention 全程可用。
 """
 
 from __future__ import annotations
@@ -25,18 +25,13 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from .config import SamplingConfig, StepMemConfig
 from .errors import (
-    AttentionUnavailableError,
     ContextOverflowError,
     DimensionMismatchError,
+    HiddenStateUnavailableError,
     StepMemError,
 )
 from .sampling import Sampler, make_generator
-from .stepping import (
-    AttentionSample,
-    StepTracker,
-    cosine_overlap,
-    reduce_attention,
-)
+from .stepping import StepTracker, cosine_similarity
 from .store import VectorStore
 from .types import (
     DoneEvent,
@@ -121,8 +116,8 @@ class StepMemEngine:
         self._lock = threading.RLock()
         self._device = resolve_device(self.config.device)
 
-        # 写入模式需要注意力切分步骤；非写入模式（只读服务）走逐 token 隐藏态检索，
-        # 因此可以保留 SDPA / FlashAttention 等优化。
+        # 写入模式（写步骤记忆）与只读模式（仅检索）都以隐藏状态切分步骤，
+        # 不读取注意力权重，SDPA / FlashAttention 等优化全程保留。
         self._write_mode = not (
             store.read_only if store is not None else self.config.store.read_only
         )
@@ -148,17 +143,8 @@ class StepMemEngine:
             load_kwargs = dict(self.config.load_kwargs)
             load_kwargs.setdefault("trust_remote_code", self.config.trust_remote_code)
             requested_attn = self.config.attn_implementation
-            if self._write_mode:
-                # 注意力探针必须使用 eager attention 才能拿到每层权重。
-                load_kwargs["attn_implementation"] = "eager"
-                if requested_attn not in {"auto", "eager"}:
-                    LOGGER.info(
-                        "写入模式需要 eager attention 切分步骤，已覆盖 "
-                        "attn_implementation=%r",
-                        requested_attn,
-                    )
-            elif requested_attn not in {"auto", ""}:
-                # 非写入模式保留用户指定的 SDPA / FlashAttention。
+            if requested_attn not in {"auto", ""}:
+                # 步骤切分不需要注意力权重，保留用户指定的 SDPA / FlashAttention。
                 load_kwargs["attn_implementation"] = requested_attn
             # 降低 CPU 加载峰值内存（需要 accelerate；transformers 新版本常用默认值）。
             try:
@@ -181,26 +167,21 @@ class StepMemEngine:
                 self.model.to(self._device)
         else:
             self.model = model
-            if not self._write_mode:
-                current_attn = getattr(
-                    self.model.config, "_attn_implementation", "unknown"
+            current_attn = getattr(self.model.config, "_attn_implementation", "unknown")
+            LOGGER.info("沿用传入模型现有注意力实现: %s", current_attn)
+            requested = self.config.attn_implementation
+            if requested not in {"auto", ""} and requested != current_attn:
+                LOGGER.warning(
+                    "传入模型使用 %s，而配置请求 %s；不会重建模型注意力实现",
+                    current_attn,
+                    requested,
                 )
-                LOGGER.info("非写入模式沿用模型现有注意力实现: %s", current_attn)
-                requested = self.config.attn_implementation
-                if requested not in {"auto", ""} and requested != current_attn:
-                    LOGGER.warning(
-                        "传入模型使用 %s，而配置请求 %s；非写入模式不会重建模型注意力实现",
-                        current_attn,
-                        requested,
-                    )
 
         self.model.eval()
         try:
             self.model.config.use_cache = True
         except Exception:  # pragma: no cover
             pass
-        if self._write_mode:
-            self._force_eager_attention()
 
         self._input_device = parameter_device(self.model)
         self._hidden_size = hidden_size_of(self.model)
@@ -254,7 +235,7 @@ class StepMemEngine:
 
     @property
     def write_mode(self) -> bool:
-        """True=写入模式（eager + 步骤切分）；False=只读模式（逐 token 检索）。"""
+        """True=写入模式（步骤写入记忆库）；False=只读模式（仅按步骤边界检索）。"""
         return self._write_mode
 
     @property
@@ -284,23 +265,6 @@ class StepMemEngine:
                 except Exception:  # pragma: no cover - 少数 tokenizer 只读
                     LOGGER.debug("无法设置 pad_token，继续使用 batch_size=1")
 
-    def _force_eager_attention(self) -> None:
-        current = getattr(self.model.config, "_attn_implementation", None)
-        if current == "eager":
-            return
-        setter = getattr(self.model, "set_attn_implementation", None)
-        if callable(setter):
-            try:
-                setter("eager")
-                LOGGER.debug("已通过 set_attn_implementation 切换到 eager attention")
-                return
-            except Exception as exc:  # pragma: no cover
-                LOGGER.debug("set_attn_implementation 失败: %s", exc)
-        try:
-            self.model.config._attn_implementation = "eager"
-        except Exception:  # pragma: no cover
-            pass
-
     # ------------------------------------------------------------------ 前向
 
     def _forward(
@@ -308,7 +272,6 @@ class StepMemEngine:
         input_ids: torch.Tensor,
         past_key_values,
         *,
-        capture: bool,
         position_start: int,
         capture_hidden_states: bool = False,
     ):
@@ -337,29 +300,20 @@ class StepMemEngine:
             )
         if self._supports_logits_to_keep:
             kwargs["logits_to_keep"] = 1
-        if capture:
-            kwargs["output_attentions"] = True
-            kwargs["output_hidden_states"] = True
-        elif capture_hidden_states:
+        if capture_hidden_states:
             kwargs["output_hidden_states"] = True
         with torch.inference_mode():
             outputs = self.model(**kwargs)
-        if capture:
-            if getattr(outputs, "attentions", None) is None:
-                raise AttentionUnavailableError(
-                    "模型没有返回注意力权重。请确认 transformers 版本支持 "
-                    "output_attentions，并使用 eager attention（StepMem 默认已强制）。"
-                )
-        if capture or capture_hidden_states:
+        if capture_hidden_states:
             if getattr(outputs, "hidden_states", None) is None:
-                raise AttentionUnavailableError("模型没有返回隐藏状态")
+                raise HiddenStateUnavailableError("模型没有返回隐藏状态")
         return outputs
 
     def _last_hidden_np(self, outputs) -> np.ndarray:
         """取最后一个位置的最后一层隐藏状态（CPU float32）。"""
         hidden_states = getattr(outputs, "hidden_states", None)
         if hidden_states is None:
-            raise AttentionUnavailableError("模型没有返回隐藏状态")
+            raise HiddenStateUnavailableError("模型没有返回隐藏状态")
         with torch.inference_mode():
             return (
                 hidden_states[-1][0, -1]
@@ -575,17 +529,11 @@ class StepMemEngine:
         max_new_tokens: int = 64,
         sampling=None,
     ) -> ProfileResult:
-        """无记忆、无注入地跑一段生成，采集注意力相似度与隐藏状态。
+        """无记忆、无注入地跑一段生成，采集相邻 token 隐藏状态相似度与隐藏状态。
 
-        用于 ``stepmem calibrate`` 估计合适的边界/检索阈值。需要 eager attention；
-        非写入模式默认使用 SDPA/FlashAttention，会拒绝该调用。
+        用于 ``stepmem calibrate`` 估计合适的边界/检索阈值。只依赖隐藏状态，
+        任意注意力实现（SDPA / FlashAttention / eager）下均可运行。
         """
-        attn_impl = getattr(self.model.config, "_attn_implementation", None)
-        if not self.write_mode and attn_impl != "eager":
-            raise StepMemError(
-                "profile/阈值校准需要注意力权重；请使用写入模式，或显式以 "
-                "attn_implementation='eager' 加载模型"
-            )
         if messages is not None:
             prompt_text = self.format_chat(messages)
             prompt_ids = self._encode(prompt_text, add_special_tokens=False)
@@ -619,7 +567,6 @@ class StepMemEngine:
         outputs = self._forward(
             torch.tensor([prompt_ids], dtype=torch.long, device=device),
             None,
-            capture=False,
             position_start=0,
         )
         past = outputs.past_key_values
@@ -628,7 +575,7 @@ class StepMemEngine:
         token_ids: list[int] = []
         hidden_states: list[np.ndarray] = []
         similarities: list[Optional[float]] = []
-        previous_sample: Optional[AttentionSample] = None
+        previous_hidden: Optional[np.ndarray] = None
         finish_reason = "max_new_tokens"
 
         for _ in range(sampling_cfg.max_new_tokens):
@@ -645,32 +592,16 @@ class StepMemEngine:
             outputs = self._forward(
                 torch.tensor([[token]], dtype=torch.long, device=device),
                 past,
-                capture=True,
+                capture_hidden_states=True,
                 position_start=next_position,
             )
             past = outputs.past_key_values
-            position = next_position
             next_position += 1
             logits = outputs.logits[0, -1].float()
-            with torch.inference_mode():
-                vector = reduce_attention(
-                    outputs.attentions,
-                    layers=self.config.stepping.attention_layers,
-                    head_reduction=self.config.stepping.head_reduction,
-                )
-                hidden = (
-                    outputs.hidden_states[-1][0, -1]
-                    .detach()
-                    .to("cpu", torch.float32)
-                    .numpy()
-                    .copy()
-                )
-            sample = AttentionSample(
-                vector=vector, start_position=position + 1 - vector.shape[0]
-            )
-            similarities.append(cosine_overlap(previous_sample, sample))
-            previous_sample = sample
-            hidden_states.append(np.asarray(hidden, dtype=np.float32))
+            hidden = self._last_hidden_np(outputs)
+            similarities.append(cosine_similarity(previous_hidden, hidden))
+            previous_hidden = hidden
+            hidden_states.append(hidden)
             decoder.update(token_ids)
             if sampling_cfg.stop_strings and find_stop_string(
                 decoder.text, sampling_cfg.stop_strings
@@ -696,7 +627,7 @@ class StepMemEngine:
             text=text,
             token_ids=token_ids,
             token_texts=token_texts,
-            attention_similarities=similarities,
+            hidden_similarities=similarities,
             hidden_states=hidden_array,
             finish_reason=finish_reason,
         )
@@ -752,7 +683,9 @@ class _GenerationSession:
             torch.manual_seed(int(sampling.seed))
         self.eos_ids = engine._eos_ids(sampling)
         self.write_mode = engine.write_mode
-        self.tracker = StepTracker(self.cfg.stepping) if self.write_mode else None
+        # 两种模式都按隐藏状态切分步骤：写入模式据此写库，只读模式据此
+        # 确定检索时机（每个新步骤首 token 的隐藏状态作为查询键）。
+        self.tracker = StepTracker(self.cfg.stepping)
         self.decoder = IncrementalDecoder(
             engine.tokenizer, skip_special_tokens=True
         )
@@ -779,31 +712,29 @@ class _GenerationSession:
         outputs = self.engine._forward(
             torch.tensor([self.prompt_ids], dtype=torch.long, device=device),
             None,
-            capture=False,
             position_start=0,
         )
         self.past_key_values = outputs.past_key_values
         self.logits = outputs.logits[0, -1].float()
 
-        if self.write_mode:
-            yield from self._run_write_loop(device)
-        else:
-            yield from self._run_read_only_loop(device)
+        yield from self._run_generation_loop(device)
 
         if self.finish_reason is None:
             self.finish_reason = "max_new_tokens"
 
-        if self.write_mode:
-            assert self.tracker is not None
-            closed = self.tracker.finish()
-            if closed is not None:
-                yield from self._close_step(closed, is_final=True)
+        closed = self.tracker.finish()
+        if closed is not None:
+            yield from self._close_step(closed, is_final=True)
 
         yield DoneEvent(result=self._build_result())
 
-    def _run_write_loop(self, device) -> Iterator:
-        """写入模式：eager 注意力 + 步骤切分 + 步骤边界检索。"""
-        assert self.tracker is not None
+    def _run_generation_loop(self, device) -> Iterator:
+        """逐 token 生成：隐藏状态切分步骤，步骤边界上检索并注入记忆。
+
+        写入模式与只读模式走同一条循环：每个 token 的最后一层隐藏状态
+        交给 StepTracker 判定边界；关闭的步骤仅在写入模式下写入记忆库，
+        每个新步骤首 token 的隐藏状态作为查询键触发检索。
+        """
         for _ in range(self.sampling.max_new_tokens):
             if self.next_position >= self.engine.max_positions:
                 self.finish_reason = "context_limit"
@@ -818,13 +749,13 @@ class _GenerationSession:
                 self.finish_reason = "eos"
                 break
 
-            # 采样出的 token 先进入上下文，再前向以获得隐藏状态与注意力。
+            # 采样出的 token 先进入上下文，再前向以获得隐藏状态。
             self.ctx_ids.append(token)
             self.generated_ids.append(token)
             outputs = self.engine._forward(
                 torch.tensor([[token]], dtype=torch.long, device=device),
                 self.past_key_values,
-                capture=True,
+                capture_hidden_states=True,
                 position_start=self.next_position,
             )
             self.past_key_values = outputs.past_key_values
@@ -863,17 +794,8 @@ class _GenerationSession:
                 )
                 break
 
-            with torch.inference_mode():
-                vector = reduce_attention(
-                    outputs.attentions,
-                    layers=self.cfg.stepping.attention_layers,
-                    head_reduction=self.cfg.stepping.head_reduction,
-                )
             hidden = self.engine._last_hidden_np(outputs)
-            sample = AttentionSample(
-                vector=vector, start_position=position + 1 - vector.shape[0]
-            )
-            decision = self.tracker.observe(position, token, hidden, sample)
+            decision = self.tracker.observe(position, token, hidden)
 
             composed = self._compose_output_text()
             delta = self._emit_delta(composed)
@@ -913,81 +835,6 @@ class _GenerationSession:
                     yield from self._retrieve_and_inject(
                         step, hidden, position, token
                     )
-
-    def _run_read_only_loop(self, device) -> Iterator:
-        """非写入模式：不切分步骤，每个生成 token 的隐藏态都检索。"""
-        for _ in range(self.sampling.max_new_tokens):
-            if self.next_position >= self.engine.max_positions:
-                self.finish_reason = "context_limit"
-                break
-
-            with torch.inference_mode():
-                token = self.sampler.sample(
-                    self.logits, self.ctx_ids, self.generator
-                )
-
-            if token in self.eos_ids:
-                self.finish_reason = "eos"
-                break
-
-            self.ctx_ids.append(token)
-            self.generated_ids.append(token)
-            outputs = self.engine._forward(
-                torch.tensor([[token]], dtype=torch.long, device=device),
-                self.past_key_values,
-                capture=False,
-                capture_hidden_states=True,
-                position_start=self.next_position,
-            )
-            self.past_key_values = outputs.past_key_values
-            position = self.next_position
-            self.next_position += 1
-            self.logits = outputs.logits[0, -1].float()
-
-            self._text_before_last_token = self.decoder.text
-            self.decoder.update(self.generated_ids)
-            self.generated_text = self.decoder.text
-
-            stop = (
-                find_stop_string(self.generated_text, self.sampling.stop_strings)
-                if self.sampling.stop_strings
-                else None
-            )
-            if stop is not None:
-                self.finish_reason = "stop_string"
-                visible = self._compose_output_text(
-                    self.generated_text[: stop[0]]
-                )
-                self._final_output_text = visible
-                delta = self._emit_delta(visible)
-                yield TokenEvent(
-                    token_id=token,
-                    text=delta,
-                    context_position=position,
-                    step_index=-1,
-                    generated_text=visible,
-                )
-                break
-
-            hidden = self.engine._last_hidden_np(outputs)
-            composed = self._compose_output_text()
-            delta = self._emit_delta(composed)
-            yield TokenEvent(
-                token_id=token,
-                text=delta,
-                context_position=position,
-                step_index=-1,
-                generated_text=composed,
-            )
-
-            if self.cfg.retrieval.enabled:
-                yield from self._retrieve_and_inject(
-                    None,
-                    hidden,
-                    position,
-                    token,
-                    emit_rejected=False,
-                )
 
     # ------------------------------------------------------------------ 步骤收尾
 
@@ -1131,7 +978,6 @@ class _GenerationSession:
         outputs = self.engine._forward(
             torch.tensor([ids], dtype=torch.long, device=self.engine.device),
             self.past_key_values,
-            capture=False,
             position_start=position,
         )
         self.past_key_values = outputs.past_key_values
@@ -1153,7 +999,7 @@ class _GenerationSession:
         excluded: set[int] = set()
         # exclude_injected 对两种模式一致生效（可选功能，默认关闭）：
         # True 时同一条记录在一次生成中最多注入一次；False 时允许重复注入。
-        # 非写入模式逐 token 检索，关闭去重时同一记忆可能在连续 token 上
+        # 检索发生在步骤边界上，关闭去重时同一记忆可能在相邻步骤上
         # 重复注入，由调用方按需权衡。
         if cfg.exclude_injected:
             excluded.update(self.injected_record_ids)

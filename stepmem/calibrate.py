@@ -1,10 +1,10 @@
-"""阈值校准：用真实生成过程估计注意力边界阈值与检索阈值。
+"""阈值校准：用真实生成过程估计隐藏状态边界阈值与检索阈值。
 
 步骤边界阈值与检索阈值高度依赖模型和文本分布。StepMem 不采用固定假设，而是
 实际运行一段无记忆生成，统计：
 
-* 相邻 token 注意力分布的余弦相似度 → 按目标平均步骤长度取分位数；
-* 步骤首 token 隐藏状态的成对余弦相似度 → 取同主题分位数作为检索阈值参考，
+* 相邻 token 隐藏状态的余弦相似度 → 按目标平均步骤长度取分位数；
+* 隐藏状态的成对余弦相似度 → 取同主题分位数作为检索阈值参考，
   同时报告跨主题分布，便于判断两个分布的分离程度。
 """
 
@@ -76,15 +76,15 @@ def calibrate(
             sampling={"do_sample": False, "seed": seed},
         )
         profiles.append(profile)
-        attn = [s for s in profile.attention_similarities if s is not None]
+        hidden = [s for s in profile.hidden_similarities if s is not None]
         per_prompt.append(
             {
                 "index": idx,
                 "prompt": prompt,
                 "generated_tokens": len(profile.token_ids),
                 "finish_reason": profile.finish_reason,
-                "attention_similarity": _percentiles(
-                    attn, (5, 10, 12.5, 25, 50, 75, 90, 95)
+                "hidden_similarity": _percentiles(
+                    hidden, (5, 10, 12.5, 25, 50, 75, 90, 95)
                 ),
                 "hidden_pair": _percentiles(
                     _pairwise_cosines(profile.hidden_states), (50, 90, 95, 99)
@@ -92,10 +92,10 @@ def calibrate(
             }
         )
 
-    attention_sims = [
+    hidden_sims = [
         s
         for profile in profiles
-        for s in profile.attention_similarities
+        for s in profile.hidden_similarities
         if s is not None
     ]
     within_hidden: list[float] = []
@@ -112,16 +112,16 @@ def calibrate(
             bn = b / np.maximum(np.linalg.norm(b, axis=1, keepdims=True), 1e-8)
             cross_hidden.extend((an @ bn.T).reshape(-1).tolist())
 
-    attn_p = _percentiles(
-        attention_sims, (1, 5, 10, 12.5, 25, 50, 75, 90, 95, 99)
+    hidden_p = _percentiles(
+        hidden_sims, (1, 5, 10, 12.5, 25, 50, 75, 90, 95, 99)
     )
     within_p = _percentiles(within_hidden, (5, 25, 50, 75, 90, 95, 99))
     cross_p = _percentiles(cross_hidden, (50, 90, 95, 99, 99.9))
 
     suggested_boundary = None
-    if attention_sims:
+    if hidden_sims:
         q = 100.0 / float(target_step_tokens)
-        suggested_boundary = float(np.clip(np.percentile(attention_sims, q), 0.0, 1.0))
+        suggested_boundary = float(np.clip(np.percentile(hidden_sims, q), 0.0, 1.0))
 
     suggested_retrieval = None
     if within_hidden:
@@ -143,9 +143,9 @@ def calibrate(
     report = {
         "model": engine.model_id,
         "prompts": per_prompt,
-        "attention_similarity": {
-            "count": len(attention_sims),
-            "percentiles": attn_p,
+        "hidden_similarity": {
+            "count": len(hidden_sims),
+            "percentiles": hidden_p,
         },
         "hidden_within_prompt": {
             "count": len(within_hidden),
@@ -160,7 +160,7 @@ def calibrate(
         "suggested_boundary_threshold": suggested_boundary,
         "suggested_retrieval_threshold": suggested_retrieval,
         "notes": [
-            "boundary_threshold 取相邻注意力相似度的 100/target_step_tokens 分位数，"
+            "boundary_threshold 取相邻隐藏状态相似度的 100/target_step_tokens 分位数，"
             "含义是约每 target_step_tokens 个 token 切一刀。",
             "retrieval_threshold 取同 prompt 隐藏状态成对相似度的 p95，"
             "并确保不低于跨 prompt 的 p99；实际使用应结合任务精度需求调整。",

@@ -35,8 +35,7 @@ class RetrievalHit:
 class RetrievalInfo:
     """一次检索决策记录。
 
-    position 是触发检索的 token 在上下文中的绝对位置；写入模式下通常是步骤首
-    token，非写入模式下是每个生成 token。
+    position 是触发检索的 token 在上下文中的绝对位置，即新步骤的首 token。
     """
 
     similarity: Optional[float]
@@ -69,7 +68,7 @@ class StepInfo:
 class InjectionInfo:
     """一次成功的记忆注入。text 是实际写入回复/上下文的文本。
 
-    step_index=-1 表示非写入模式（按 token 检索，没有步骤）。
+    step_index 是触发注入的步骤索引。
     """
 
     step_index: int
@@ -127,17 +126,17 @@ class ProfileResult:
     text: str
     token_ids: list[int]
     token_texts: list[str]
-    attention_similarities: list[Optional[float]]
+    hidden_similarities: list[Optional[float]]
     hidden_states: np.ndarray
     finish_reason: str
 
     def summary(self) -> dict[str, Any]:
-        sims = [s for s in self.attention_similarities if s is not None]
+        sims = [s for s in self.hidden_similarities if s is not None]
         return {
             "generated_tokens": len(self.token_ids),
-            "attention_similarity_count": len(sims),
-            "attention_similarity_min": float(np.min(sims)) if sims else None,
-            "attention_similarity_max": float(np.max(sims)) if sims else None,
+            "hidden_similarity_count": len(sims),
+            "hidden_similarity_min": float(np.min(sims)) if sims else None,
+            "hidden_similarity_max": float(np.max(sims)) if sims else None,
             "finish_reason": self.finish_reason,
         }
 
@@ -152,7 +151,7 @@ class TokenEvent:
     """新生成一个 token。text 为相对上次事件的增量文本。
 
     ``generated_text`` 是截至当前的完整可见输出（可能包含已注入的记忆文本），
-    而不是仅模型生成的 token 文本。非写入模式 ``step_index`` 为 -1。
+    而不是仅模型生成的 token 文本。``step_index`` 是当前步骤索引。
     """
 
     token_id: int
@@ -182,7 +181,7 @@ class StepEndEvent:
 
 @dataclass
 class RetrievalEvent:
-    step_index: int  # -1 表示非写入模式的逐 token 检索
+    step_index: int  # 触发检索的步骤索引
     similarity: Optional[float]
     accepted: bool
     reason: str
@@ -196,7 +195,6 @@ class InjectionEvent:
     """记忆注入事件：text 同时写入可见回复和 KV cache。
 
     流式消费方需要把 ``text`` 追加到可见输出；``DoneEvent.result.text`` 已包含它。
-    非写入模式 ``step_index`` 为 -1。
     """
 
     step_index: int

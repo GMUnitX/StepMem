@@ -46,7 +46,7 @@ def main() -> None:
     cfg = StepMemConfig(
         model=args.model,
         device=args.device,
-        stepping=SteppingConfig(attention_layers=(-1,), boundary_threshold=0.75),
+        stepping=SteppingConfig(boundary_threshold=0.58),
         retrieval=RetrievalConfig(
             enabled=True,
             threshold=0.5,

@@ -12,7 +12,6 @@ import numpy as np
 import torch
 
 from stepmem import (
-    AttentionSample,
     DoneEvent,
     InjectionEvent,
     RetrievalEvent,
@@ -21,18 +20,18 @@ from stepmem import (
     StepMemConfig,
     StepMemEngine,
     SteppingConfig,
+    StepStartEvent,
+    StepEndEvent,
     StepTracker,
     StoreConfig,
     VectorStore,
-    cosine_overlap,
+    cosine_similarity,
     load_memory_dataset,
-    reduce_attention,
-    resolve_attention_layers,
     sanitize_memory_text,
     strip_matched_prefix,
     validate_memory_record,
 )
-from stepmem.errors import DimensionMismatchError, StepMemError, StoreError
+from stepmem.errors import DimensionMismatchError, StoreError
 from stepmem.sampling import Sampler, make_generator
 from stepmem.stepping import ClosedStep
 from stepmem.utils import IncrementalDecoder, find_stop_string, to_jsonable
@@ -240,67 +239,48 @@ class TestVectorStore(unittest.TestCase):
 
 
 # ----------------------------------------------------------------------------
-# 注意力与步骤状态机
+# 隐藏状态与步骤状态机
 # ----------------------------------------------------------------------------
 
 
-class TestAttentionAndStepping(unittest.TestCase):
-    def test_reduce_attention(self):
-        layer0 = torch.tensor(
-            [[[[0.2, 0.3, 0.5]], [[0.4, 0.4, 0.2]]]]
-        )  # [1, 2 heads, 1, 3]
-        layer1 = torch.tensor([[[[0.1, 0.1, 0.8]], [[0.3, 0.3, 0.4]]]])
-        vec = reduce_attention((layer0, layer1), layers=(0, 1), head_reduction="mean")
-        expected = np.array([0.25, 0.275, 0.475], dtype=np.float32)
-        np.testing.assert_allclose(vec, expected, rtol=0, atol=1e-6)
-
-        last = reduce_attention((layer0, layer1), layers=(-1,), head_reduction="mean")
-        np.testing.assert_allclose(last, [0.2, 0.2, 0.6], atol=1e-6)
-
-        first_head = reduce_attention((layer0, layer1), layers=(0,), head_reduction="first")
-        np.testing.assert_allclose(first_head, [0.2, 0.3, 0.5], atol=1e-6)
-
-    def test_resolve_layers(self):
-        self.assertEqual(resolve_attention_layers(None, 3), [0, 1, 2])
-        self.assertEqual(resolve_attention_layers((-1,), 3), [2])
-        self.assertEqual(resolve_attention_layers((0, -1, 0), 3), [0, 2])
-        with self.assertRaises(ValueError):
-            resolve_attention_layers((3,), 3)
-
-    def test_cosine_overlap_alignment(self):
-        a = AttentionSample(np.array([1, 2, 3, 4], dtype=np.float32), 0)
-        b = AttentionSample(np.array([2, 3, 4, 5], dtype=np.float32), 1)
-        self.assertAlmostEqual(cosine_overlap(a, b), 1.0, places=6)
-
-        c = AttentionSample(np.array([1, 0], dtype=np.float32), 0)
-        d = AttentionSample(np.array([0, 1], dtype=np.float32), 2)
-        self.assertIsNone(cosine_overlap(c, d))
-        self.assertIsNone(cosine_overlap(None, d))
-
-        zero = AttentionSample(np.zeros(3, dtype=np.float32), 0)
-        self.assertIsNone(cosine_overlap(zero, a))
+class TestHiddenStateStepping(unittest.TestCase):
+    def test_cosine_similarity(self):
+        a = np.array([1, 2, 3, 4], dtype=np.float32)
+        self.assertAlmostEqual(cosine_similarity(a, a * 2), 1.0, places=6)
+        self.assertAlmostEqual(
+            cosine_similarity(
+                np.array([1, 0], dtype=np.float32),
+                np.array([0, 1], dtype=np.float32),
+            ),
+            0.0,
+            places=6,
+        )
+        # 形状不一致、None、零向量都视为不可比较
+        self.assertIsNone(cosine_similarity(np.ones(3), np.ones(4)))
+        self.assertIsNone(cosine_similarity(None, np.ones(3)))
+        self.assertIsNone(cosine_similarity(np.zeros(3), np.ones(3)))
 
     def test_tracker_boundary_and_finish(self):
         tracker = StepTracker(SteppingConfig(boundary_threshold=0.5, min_step_tokens=1))
-        same = AttentionSample(np.array([1, 0, 0], dtype=np.float32), 0)
-        orthogonal = AttentionSample(np.array([0, 1, 0], dtype=np.float32), 0)
+        same = np.array([1, 0, 0], dtype=np.float32)
+        orthogonal = np.array([0, 1, 0], dtype=np.float32)
 
-        d0 = tracker.observe(0, 10, np.ones(4), same)
+        d0 = tracker.observe(0, 10, same)
         self.assertTrue(d0.started)
         self.assertEqual(d0.reason, "initial")
 
-        d1 = tracker.observe(1, 11, np.ones(4), same)
+        d1 = tracker.observe(1, 11, same)
         self.assertFalse(d1.started)
         self.assertIsNone(d1.closed)
         self.assertAlmostEqual(d1.similarity, 1.0)
 
-        d2 = tracker.observe(2, 12, np.ones(4), orthogonal)
+        d2 = tracker.observe(2, 12, orthogonal)
         self.assertTrue(d2.started)
         self.assertEqual(d2.reason, "threshold")
         self.assertIsInstance(d2.closed, ClosedStep)
         self.assertEqual(d2.closed.token_ids, [10, 11])
         self.assertEqual((d2.closed.start_position, d2.closed.end_position), (0, 1))
-        np.testing.assert_allclose(d2.closed.key, np.ones(4))
+        np.testing.assert_allclose(d2.closed.key, same)
 
         final = tracker.finish()
         self.assertEqual(final.token_ids, [12])
@@ -309,12 +289,12 @@ class TestAttentionAndStepping(unittest.TestCase):
 
     def test_min_step_tokens(self):
         tracker = StepTracker(SteppingConfig(boundary_threshold=0.9, min_step_tokens=2))
-        high = AttentionSample(np.array([1, 0], dtype=np.float32), 0)
-        low = AttentionSample(np.array([0, 1], dtype=np.float32), 0)
-        tracker.observe(0, 1, np.ones(3), high)
-        d1 = tracker.observe(1, 2, np.ones(3), low)
+        high = np.array([1, 0], dtype=np.float32)
+        low = np.array([0, 1], dtype=np.float32)
+        tracker.observe(0, 1, high)
+        d1 = tracker.observe(1, 2, low)
         self.assertFalse(d1.started)  # 只有 1 个 token，忽略边界
-        d2 = tracker.observe(2, 3, np.ones(3), high)
+        d2 = tracker.observe(2, 3, high)
         self.assertTrue(d2.started)
         self.assertEqual(d2.closed.token_ids, [1, 2])
 
@@ -324,18 +304,18 @@ class TestAttentionAndStepping(unittest.TestCase):
                 boundary_threshold=0.0, min_step_tokens=1, max_step_tokens=2
             )
         )
-        same = AttentionSample(np.array([1, 0], dtype=np.float32), 0)
-        tracker.observe(0, 1, np.ones(3), same)
-        tracker.observe(1, 2, np.ones(3), same)
-        decision = tracker.observe(2, 3, np.ones(3), same)
+        same = np.array([1, 0], dtype=np.float32)
+        tracker.observe(0, 1, same)
+        tracker.observe(1, 2, same)
+        decision = tracker.observe(2, 3, same)
         self.assertTrue(decision.started)
         self.assertEqual(decision.reason, "max_tokens")
         self.assertEqual(decision.closed.token_ids, [1, 2])
 
-    def test_no_attention_means_no_boundary(self):
+    def test_no_hidden_state_means_no_boundary(self):
         tracker = StepTracker(SteppingConfig(boundary_threshold=1.0))
-        tracker.observe(0, 1, np.ones(3), None)
-        decision = tracker.observe(1, 2, np.ones(3), None)
+        tracker.observe(0, 1, None)
+        decision = tracker.observe(1, 2, None)
         self.assertFalse(decision.started)
         self.assertIsNone(decision.similarity)
 
@@ -434,13 +414,13 @@ class TestConfigAndUtils(unittest.TestCase):
         cfg = StepMemConfig.from_dict(
             {
                 "model": "m",
-                "stepping": {"attention_layers": [0, -1], "boundary_threshold": 0.7},
+                "stepping": {"boundary_threshold": 0.7},
                 "retrieval": {"threshold": 0.4, "enabled": False},
                 "sampling": {"stop_strings": ["</s>"], "max_new_tokens": 5},
                 "store": {"path": None},
             }
         )
-        self.assertEqual(cfg.stepping.attention_layers, (0, -1))
+        self.assertEqual(cfg.stepping.boundary_threshold, 0.7)
         self.assertEqual(cfg.sampling.stop_strings, ("</s>",))
         restored = StepMemConfig.from_dict(cfg.to_dict())
         self.assertEqual(restored, cfg)
@@ -743,18 +723,19 @@ class TestEngineTiny(unittest.TestCase):
             self.assertEqual(result.stats.injections, 1)
             self.assertGreater(result.stats.injected_tokens, 0)
             self.assertEqual(result.stats.stored_steps, 0)
-            self.assertEqual(result.stats.steps, 0)
-            self.assertEqual(result.steps, [])
+            # 只读模式同样按隐藏状态切分步骤，只是不写库
+            self.assertGreaterEqual(result.stats.steps, 1)
+            self.assertTrue(result.steps)
+            self.assertFalse(any(step.stored for step in result.steps))
             self.assertEqual(len(engine2.store), 1)
             accepted = [info for info in result.retrievals if info.accepted]
             self.assertTrue(accepted)
             self.assertEqual(accepted[0].reason, "injected")
-            self.assertFalse(
-                any(
-                    type(event).__name__ in {"StepStartEvent", "StepEndEvent"}
-                    for event in events
-                )
-            )
+            starts = [e for e in events if isinstance(e, StepStartEvent)]
+            ends = [e for e in events if isinstance(e, StepEndEvent)]
+            self.assertTrue(starts)
+            self.assertTrue(ends)
+            self.assertFalse(any(e.stored for e in ends))
 
     def test_ambiguous_recall_is_rejected(self):
         import tempfile
@@ -787,7 +768,7 @@ class TestEngineTiny(unittest.TestCase):
             )
             self.assertEqual(result.stats.injections, 0)
             self.assertEqual(len(result.injections), 0)
-            self.assertEqual(result.stats.steps, 0)
+            self.assertGreaterEqual(result.stats.steps, 1)
             self.assertTrue(result.retrievals)
             self.assertFalse(result.retrievals[0].accepted)
             self.assertEqual(result.retrievals[0].reason, "ambiguous")
@@ -800,7 +781,7 @@ class TestEngineTiny(unittest.TestCase):
             engine, ["abc", "xyz"], max_new_tokens=4, target_step_tokens=2
         )
         report = result.report
-        self.assertEqual(report["attention_similarity"]["count"], 6)
+        self.assertEqual(report["hidden_similarity"]["count"], 6)
         self.assertIsNotNone(report["suggested_boundary_threshold"])
         self.assertIsNotNone(report["suggested_retrieval_threshold"])
         self.assertEqual(report["hidden_within_prompt"]["count"], 12)
@@ -818,7 +799,7 @@ class TestEngineTiny(unittest.TestCase):
             self.assertEqual(result.stats.generated_tokens, 2)
             self.assertEqual(engine.model_id, tmp)
 
-    def test_read_only_mode_uses_optimized_attention_and_per_token_retrieval(self):
+    def test_read_only_mode_keeps_optimized_attention_and_steps(self):
         import tempfile
         from pathlib import Path
 
@@ -828,7 +809,7 @@ class TestEngineTiny(unittest.TestCase):
             memory_dir = root / "memory"
             self.model.save_pretrained(model_dir)
 
-            # 写入模式：eager + 步骤切分，用于训练记忆
+            # 写入模式：不再强制 eager，SDPA/FlashAttention 与步骤切分共存
             engine1 = StepMemEngine(
                 _cfg(
                     model=str(model_dir),
@@ -836,7 +817,7 @@ class TestEngineTiny(unittest.TestCase):
                 ),
                 tokenizer=self.tokenizer,
             )
-            self.assertEqual(engine1.model.config._attn_implementation, "eager")
+            self.assertNotEqual(engine1.model.config._attn_implementation, "eager")
             trained = engine1.train_memory(
                 [{"user": "abc", "assistant": "helloworld"}],
                 sampling={"do_sample": False},
@@ -844,7 +825,7 @@ class TestEngineTiny(unittest.TestCase):
             self.assertEqual(trained.stats.stored, 1)
             engine1.close()
 
-            # 非写入模式：保留 SDPA/FlashAttention，不切分步骤，每 token 检索
+            # 非写入模式：同样按隐藏状态切分步骤，检索只发生在步骤边界上
             cfg2 = _cfg(
                 model=str(model_dir),
                 store=StoreConfig(path=str(memory_dir), read_only=True),
@@ -857,8 +838,6 @@ class TestEngineTiny(unittest.TestCase):
             self.assertNotEqual(
                 engine2.model.config._attn_implementation, "eager"
             )
-            with self.assertRaises(StepMemError):
-                engine2.profile(prompt="abc", max_new_tokens=1)
 
             events = list(
                 engine2.stream_chat(
@@ -867,16 +846,19 @@ class TestEngineTiny(unittest.TestCase):
             )
             result = [e for e in events if isinstance(e, DoneEvent)][0].result
 
-            self.assertEqual(result.stats.steps, 0)
-            self.assertEqual(result.steps, [])
+            self.assertGreaterEqual(result.stats.steps, 1)
             self.assertEqual(result.stats.generated_tokens, 3)
-            self.assertEqual(len(result.retrievals), 3)  # 每个生成 token 都检索
+            self.assertEqual(
+                len(result.retrievals), result.stats.steps
+            )  # 每个步骤边界检索一次
             self.assertGreaterEqual(len(result.injections), 1)
             self.assertIn("helloworld", result.text)
-            self.assertFalse(
+            self.assertTrue(
+                any(isinstance(e, StepStartEvent) for e in events)
+            )
+            self.assertTrue(
                 any(
-                    type(event).__name__ in {"StepStartEvent", "StepEndEvent"}
-                    for event in events
+                    isinstance(e, StepEndEvent) and not e.stored for e in events
                 )
             )
 
@@ -920,8 +902,8 @@ class TestEngineTiny(unittest.TestCase):
                         "abc",
                         SamplingConfig(max_new_tokens=1, do_sample=False),
                     )
-                    # 用同一个查询键连续检索两次：等价于逐 token 检索中
-                    # 连续两个 token 都命中同一条记忆。
+                    # 用同一个查询键连续检索两次：等价于相邻两个步骤边界
+                    # 都命中同一条记忆。
                     events = []
                     events.extend(session._retrieve_and_inject(None, key, 0, 7))
                     events.extend(session._retrieve_and_inject(None, key, 0, 7))
@@ -997,10 +979,10 @@ class TestEngineTiny(unittest.TestCase):
             prompt="abc", max_new_tokens=4, sampling={"do_sample": False}
         )
         self.assertEqual(len(profile.token_ids), 4)
-        self.assertEqual(len(profile.attention_similarities), 4)
-        self.assertIsNone(profile.attention_similarities[0])
+        self.assertEqual(len(profile.hidden_similarities), 4)
+        self.assertIsNone(profile.hidden_similarities[0])
         self.assertEqual(profile.hidden_states.shape, (4, 32))
-        self.assertTrue(all(s is not None for s in profile.attention_similarities[1:]))
+        self.assertTrue(all(s is not None for s in profile.hidden_similarities[1:]))
 
     def test_context_limit(self):
         cfg = _cfg(max_context_tokens=5)

@@ -12,7 +12,6 @@ from typing import Any, Optional
 _LOG_LEVELS = {"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"}
 _DTYPES = {"auto", "float32", "float16", "bfloat16", "float64"}
 _STORE_BACKENDS = {"numpy", "faiss"}
-_HEAD_REDUCTIONS = {"mean", "first"}
 
 
 def _build(cls, data):
@@ -28,20 +27,6 @@ def _build(cls, data):
     if unknown:
         raise ValueError(f"{cls.__name__} 存在未知配置项: {unknown}")
     return cls(**data)
-
-
-def _as_int_tuple(value, name: str) -> Optional[tuple[int, ...]]:
-    if value is None:
-        return None
-    if isinstance(value, int):
-        return (int(value),)
-    try:
-        items = tuple(int(v) for v in value)
-    except TypeError as exc:  # pragma: no cover - 仅在错误输入时触发
-        raise TypeError(f"{name} 必须是整数序列") from exc
-    if not items:
-        raise ValueError(f"{name} 不能为空；若要使用全部层请设为 None")
-    return items
 
 
 def _as_str_tuple(value, name: str) -> tuple[str, ...]:
@@ -72,44 +57,31 @@ def _as_int_tuple_values(value, name: str) -> tuple[int, ...]:
 class SteppingConfig:
     """步骤切分参数。
 
-    仅在写入模式（store.read_only=False）生效；非写入模式不读取注意力、不切分步骤。
+    步骤边界由相邻 token 最后一层隐藏状态的余弦相似度判定，写入模式与
+    非写入模式使用同一套逻辑，因此两种模式都不需要读取注意力权重，
+    SDPA / FlashAttention 均可正常工作。
 
-    attention_layers:
-        - ``None``：对全部层的注意力取平均；
-        - ``(-1,)``（默认）：只使用最后一层，与查询键/存储键所在层一致；
-        - ``(0, 12, -1)``：对指定层取平均。
-    head_reduction:
-        多头归约方式，默认 ``mean``（对多头取平均）。
     boundary_threshold:
-        相邻 token 注意力分布的余弦相似度 **低于** 该值即切分。默认值基于
-        Qwen2.5-0.5B 最后一层注意力的经验分布（约 0.72~0.78），不同模型建议用
-        ``stepmem calibrate`` 重新校准。
+        相邻 token 隐藏状态的余弦相似度 **低于** 该值即切分。默认值基于
+        Qwen2.5-0.5B-Instruct 隐藏状态余弦的经验分布（约 0.55~0.62 对应平均
+        步长 5~8 token），不同模型建议用 ``stepmem calibrate`` 重新校准。
     min_step_tokens:
         步骤最短 token 数。未达到该长度时忽略边界信号，避免碎片化。
     max_step_tokens:
         步骤最长 token 数，0 表示不限制。超长时强制切分。
     """
 
-    attention_layers: Optional[tuple[int, ...]] = (-1,)
-    head_reduction: str = "mean"
-    boundary_threshold: float = 0.75
+    boundary_threshold: float = 0.58
     min_step_tokens: int = 1
     max_step_tokens: int = 0
 
     def __post_init__(self) -> None:
-        self.attention_layers = _as_int_tuple(self.attention_layers, "attention_layers")
-        self.head_reduction = str(self.head_reduction).lower()
         self.boundary_threshold = float(self.boundary_threshold)
         self.min_step_tokens = int(self.min_step_tokens)
         self.max_step_tokens = int(self.max_step_tokens)
         self.validate()
 
     def validate(self) -> None:
-        if self.head_reduction not in _HEAD_REDUCTIONS:
-            raise ValueError(
-                f"head_reduction 必须是 {sorted(_HEAD_REDUCTIONS)} 之一，"
-                f"收到 {self.head_reduction!r}"
-            )
         if not (0.0 <= self.boundary_threshold <= 1.0):
             raise ValueError("boundary_threshold 必须位于 [0, 1]")
         if self.min_step_tokens < 1:
@@ -141,12 +113,12 @@ class RetrievalConfig:
         刚写入的上一段步骤几乎必然与当前查询键高度相似，默认排除以避免自激循环。
     exclude_injected:
         可选去重功能（默认关闭）：True 时同一条记忆在一次生成中最多注入一次；
-        False 时允许重复注入。非写入模式逐 token 检索，关闭去重时同一记忆
-        可能在连续 token 上重复注入并进入回复，请按需权衡。
+        False 时允许重复注入。检索发生在步骤边界上，关闭去重时同一记忆
+        可能在相邻步骤上重复注入并进入回复，请按需权衡。
     exclude_session:
         是否排除本次生成所属会话的步骤（默认 False，允许同一会话内使用早期步骤）。
     retrieve_on_initial_step:
-        首个 token 开启步骤后是否立即检索（仅写入模式）。
+        首个 token 开启步骤后是否立即检索（写入模式与非写入模式均适用）。
 
     记忆一旦通过阈值与歧义门控，就会同时进入可见回复和 KV cache，不再存在
     “只进上下文、不出现在回复里”的静默注入模式。
@@ -188,8 +160,8 @@ class StoreConfig:
     """向量库与记忆文本参数。
 
     path 为 None 时仅驻留内存；设置路径后支持跨进程持久化。
-    read_only=True 时进入非写入模式：只加载/检索记忆，不切分步骤、逐 token 检索，
-    禁止 add/save/clear，适合纯服务阶段。
+    read_only=True 时进入非写入模式：只加载/检索记忆，禁止 add/save/clear，
+    适合纯服务阶段。步骤切分照常进行，仅用于确定检索时机，不会写入任何步骤。
     sanitize_special_tokens 会移除 tokenizer 注册的特殊 token 字符串
     （EOS/BOS/PAD/UNK 及 chat template token 等），确保保存/注入的记忆干净。
     extra_special_tokens 用于补充自定义特殊字符串。
@@ -294,8 +266,8 @@ class StepMemConfig:
 
     attn_implementation:
         ``"auto"`` 表示沿用 HF 默认注意力实现（通常 SDPA，安装 FlashAttention
-        时为 FA2）。**非写入模式（store.read_only=True）**会保留该优化；
-        **写入模式**需要读取注意力权重切分步骤，因此会强制 eager。
+        时为 FA2）。步骤切分与检索只依赖隐藏状态，两种模式都不读取注意力
+        权重，该优化在写入模式与非写入模式下都会被完整保留。
     """
 
     model: str = ""

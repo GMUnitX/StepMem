@@ -45,7 +45,7 @@ def main() -> None:
     else:
         report = result.report
         print(f"模型: {report['model']}")
-        print("相邻注意力相似度分位数:", report["attention_similarity"]["percentiles"])
+        print("相邻隐藏状态相似度分位数:", report["hidden_similarity"]["percentiles"])
         print("同 prompt 隐藏态分位数:", report["hidden_within_prompt"]["percentiles"])
         print("跨 prompt 隐藏态分位数:", report["hidden_cross_prompt"]["percentiles"])
         print("建议 boundary_threshold:", report["suggested_boundary_threshold"])

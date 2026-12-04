@@ -1,6 +1,6 @@
 """StepMem · 步骤记忆拓展。
 
-用模型生成过程的注意力与隐藏状态驱动可扩展步骤记忆的 Hugging Face 推理引擎：
+用模型生成过程的隐藏状态驱动可扩展步骤记忆的 Hugging Face 推理引擎：
 支持步骤切分、步骤原文记忆、蒸馏数据训练、只读服务与可见记忆注入。
 """
 
@@ -15,21 +15,18 @@ from .config import (
 )
 from .engine import StepMemEngine
 from .errors import (
-    AttentionUnavailableError,
     ContextOverflowError,
     DimensionMismatchError,
+    HiddenStateUnavailableError,
     StepMemError,
     StoreError,
 )
 from .sampling import Sampler
 from .stepping import (
-    AttentionSample,
     ClosedStep,
     StepDecision,
     StepTracker,
-    cosine_overlap,
-    reduce_attention,
-    resolve_attention_layers,
+    cosine_similarity,
 )
 from .store import VectorStore
 from .training import (
@@ -69,12 +66,9 @@ __all__ = [
     "SamplingConfig",
     "VectorStore",
     "StepTracker",
-    "AttentionSample",
     "ClosedStep",
     "StepDecision",
-    "reduce_attention",
-    "resolve_attention_layers",
-    "cosine_overlap",
+    "cosine_similarity",
     "Sampler",
     "MemoryTrainer",
     "MemoryTrainingResult",
@@ -99,7 +93,7 @@ __all__ = [
     "InjectionEvent",
     "DoneEvent",
     "StepMemError",
-    "AttentionUnavailableError",
+    "HiddenStateUnavailableError",
     "ContextOverflowError",
     "StoreError",
     "DimensionMismatchError",

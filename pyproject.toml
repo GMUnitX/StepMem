@@ -9,7 +9,7 @@ description = "StepMem：用生成过程内部状态驱动可扩展步骤记忆�
 readme = "README.md"
 requires-python = ">=3.9"
 authors = [{ name = "StepMem" }]
-keywords = ["llm", "memory", "huggingface", "inference", "attention", "rag"]
+keywords = ["llm", "memory", "huggingface", "inference", "hidden-states", "rag"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",

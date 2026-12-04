@@ -45,7 +45,8 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
         "--attn-implementation",
         default="auto",
         choices=["auto", "eager", "sdpa", "flash_attention_2"],
-        help="非写入模式使用的注意力实现；写入模式会强制 eager",
+        help="注意力实现（auto / sdpa / flash_attention_2 / eager）；"
+        "步骤切分只依赖隐藏状态，两种模式下 SDPA / FlashAttention 都可用",
     )
     parser.add_argument("--threads", type=int, default=None, help="torch CPU 线程数")
     parser.add_argument("--trust-remote-code", action="store_true")
@@ -56,12 +57,7 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
         "--boundary-threshold",
         type=float,
         default=None,
-        help="相邻注意力余弦相似度低于该值时切分步骤",
-    )
-    parser.add_argument(
-        "--attention-layers",
-        default=None,
-        help="参与平均的层，如 '-1' 或 '0,12,-1'，'all' 表示全部层",
+        help="相邻 token 隐藏状态余弦相似度低于该值时切分步骤",
     )
     parser.add_argument("--min-step-tokens", type=int, default=None)
     parser.add_argument("--max-step-tokens", type=int, default=None)
@@ -86,7 +82,7 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--read-only-memory",
         action="store_true",
-        help="非写入模式：逐 token 检索，禁止写入/清空/保存",
+        help="只读模式：按步骤边界检索记忆，禁止写入/清空/保存",
     )
     parser.add_argument(
         "--no-sanitize-memory",
@@ -169,21 +165,6 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _parse_layers(value: Optional[str]):
-    if value is None:
-        return None  # 使用配置默认值
-    value = value.strip().lower()
-    if value in {"all", "*"}:
-        return None
-    parts = [p.strip() for p in value.split(",") if p.strip()]
-    if not parts:
-        raise argparse.ArgumentTypeError("--attention-layers 不能为空")
-    try:
-        return tuple(int(p) for p in parts)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(f"无法解析层列表: {value}") from exc
-
-
 def _build_config(args, default_memory: Optional[str]) -> StepMemConfig:
     if not args.model:
         raise SystemExit(
@@ -204,8 +185,6 @@ def _build_config(args, default_memory: Optional[str]) -> StepMemConfig:
     )
     if args.boundary_threshold is not None:
         cfg.stepping.boundary_threshold = args.boundary_threshold
-    if args.attention_layers is not None:
-        cfg.stepping.attention_layers = _parse_layers(args.attention_layers)
     if args.min_step_tokens is not None:
         cfg.stepping.min_step_tokens = args.min_step_tokens
     if args.max_step_tokens is not None:
@@ -297,7 +276,7 @@ def _retrieval_label(step) -> str:
 
 def _print_steps(result) -> None:
     if not result.steps:
-        print("（本次没有步骤：非写入模式按 token 检索，或尚未产生步骤边界）")
+        print("（本次没有步骤：尚未产生步骤边界）")
         return
     print("\n步骤明细：")
     print("  #   上下文位置   tokens  边界相似度  边界原因   存储     检索")
@@ -393,7 +372,7 @@ def _cmd_chat(args) -> int:
                     continue
                 if command == "/memories":
                     mode = (
-                        "非写入/逐token检索"
+                        "只读/步骤检索"
                         if engine.store.read_only
                         else "写入/步骤切分"
                     )
@@ -454,9 +433,7 @@ def _cmd_chat(args) -> int:
     finally:
         engine.close()
         if cfg.store.path:
-            mode = (
-                "非写入/逐token检索" if cfg.store.read_only else "写入/步骤切分"
-            )
+            mode = "只读/步骤检索" if cfg.store.read_only else "写入/步骤切分"
             print(
                 f"\n长期记忆: {len(engine.store)} 条 | 模式: {mode} | "
                 f"路径: {cfg.store.path}"
@@ -510,7 +487,7 @@ def _fmt(value) -> str:
 
 def _cmd_calibrate(args) -> int:
     cfg = _build_config(args, default_memory=None)
-    # 校准需要注意力权重；强制写入模式（eager），且不使用记忆库。
+    # 校准只做无记忆生成，不使用记忆库。
     cfg.store.path = None
     cfg.store.read_only = False
     engine = StepMemEngine(cfg)
@@ -530,10 +507,10 @@ def _cmd_calibrate(args) -> int:
 
         print(f"模型: {report['model']}")
         print(f"目标平均步骤长度: {report['target_step_tokens']} tokens\n")
-        print("相邻 token 注意力相似度：")
-        attn = report["attention_similarity"]
-        print(f"  样本数 {attn['count']}")
-        for key, value in attn["percentiles"].items():
+        print("相邻 token 隐藏状态相似度：")
+        hidden = report["hidden_similarity"]
+        print(f"  样本数 {hidden['count']}")
+        for key, value in hidden["percentiles"].items():
             print(f"  {key:>6}: {_fmt(value)}")
         print("\n隐藏状态成对余弦（同 prompt）：")
         within = report["hidden_within_prompt"]

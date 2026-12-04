@@ -33,7 +33,7 @@ def main() -> None:
     cfg = StepMemConfig(
         model=args.model,
         device=args.device,
-        stepping=SteppingConfig(attention_layers=(-1,), boundary_threshold=0.75),
+        stepping=SteppingConfig(boundary_threshold=0.58),
         retrieval=RetrievalConfig(enabled=False),  # 本示例只看步骤切分
         store=StoreConfig(path=None),
         sampling=SamplingConfig(

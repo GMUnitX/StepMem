@@ -325,7 +325,6 @@ class MemoryTrainer:
                 prefill = engine._forward(
                     torch.tensor([prompt_ids], dtype=torch.long, device=device),
                     None,
-                    capture=False,
                     position_start=0,
                 )
                 with torch.inference_mode():
@@ -342,7 +341,6 @@ class MemoryTrainer:
                 outputs = engine._forward(
                     torch.tensor([[first_token]], dtype=torch.long, device=device),
                     prefill.past_key_values,
-                    capture=False,
                     capture_hidden_states=True,
                     position_start=len(prompt_ids),
                 )

@@ -5,9 +5,9 @@
     python examples/memory_service.py --memory ./stepmem_distill_memory \
         --prompt "9 的平方是多少？"
 
-read_only=True 时引擎进入非写入模式：不切分步骤、保留 SDPA/FlashAttention，
-每个生成 token 的隐藏状态都会检索记忆。命中的记忆会直接写入可见回复（同时进入
-KV cache），服务阶段不会改写记忆库。
+read_only=True 时引擎进入非写入模式：按隐藏状态余弦切分步骤并保留
+SDPA/FlashAttention，只在每个新步骤的首 token 上用隐藏状态检索记忆。命中的
+记忆会直接写入可见回复（同时进入 KV cache），服务阶段不会改写记忆库。
 """
 
 from __future__ import annotations
@@ -43,8 +43,8 @@ def main() -> None:
     cfg = StepMemConfig(
         model=args.model,
         device=args.device,
-        attn_implementation="auto",  # 非写入模式保留 SDPA / FlashAttention
-        stepping=SteppingConfig(attention_layers=(-1,), boundary_threshold=0.75),
+        attn_implementation="auto",  # 步骤切分只依赖隐藏状态，SDPA / FlashAttention 可用
+        stepping=SteppingConfig(boundary_threshold=0.58),
         retrieval=RetrievalConfig(
             enabled=True,
             threshold=args.retrieval_threshold,

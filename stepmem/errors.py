@@ -7,11 +7,11 @@ class StepMemError(Exception):
     """StepMem 的基础异常。"""
 
 
-class AttentionUnavailableError(StepMemError):
-    """无法获取注意力权重或隐藏状态。
+class HiddenStateUnavailableError(StepMemError):
+    """无法获取最后一层隐藏状态。
 
-    注意力探针要求模型使用 eager attention，并且 transformers 版本支持
-    ``output_attentions``。部分模型/后端（例如 FlashAttention）不会返回注意力权重。
+    步骤切分与检索键都依赖 ``output_hidden_states=True`` 的输出；极少数
+    自定义模型/后端可能不返回隐藏状态。
     """
 
 
